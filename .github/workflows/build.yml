@@ -1,0 +1,92 @@
+# Builds the JadTrip open places data from the newest Overture Maps release and publishes it as a GitHub release.
+# The JadTrip trip planner admin page checks the latest release and updates the website with one button.
+name: build open places
+
+on:
+  schedule:
+    - cron: '17 2 * * 1'   # every Monday 09:17 Thailand time: a new Overture release is built once
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Overture release (empty = newest), e.g. 2026-10-21.0'
+        required: false
+        default: ''
+      force:
+        description: 'Build again even if this release is already published'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-open-places
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install
+        run: pip install -r build/requirements.txt
+
+      - name: Newest release
+        id: rel
+        env:
+          WANT: ${{ github.event.inputs.release }}
+        run: |
+          if [ -n "$WANT" ]; then REL="$WANT"; else
+            REL=$(curl -fsS https://stac.overturemaps.org/catalog.json | python3 build/newest.py)
+          fi
+          echo "release=$REL" >> "$GITHUB_OUTPUT"
+          echo "Overture release: $REL"
+
+      - name: Already published?
+        id: have
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          TAG="op-${{ steps.rel.outputs.release }}"
+          if gh release view "$TAG" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"; echo "$TAG is already published"
+          else
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Extract Thailand
+        if: steps.have.outputs.skip == '0'
+        run: python3 build/extract.py "${{ steps.rel.outputs.release }}"
+
+      - name: Build files
+        if: steps.have.outputs.skip == '0'
+        run: python3 build/build.py "${{ steps.rel.outputs.release }}"
+
+      - name: Publish release
+        if: steps.have.outputs.skip == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="op-${{ steps.rel.outputs.release }}"
+          ROWS=$(python3 -c "import json; print(json.load(open('build/out/open_places/manifest.json'))['rows'])")
+          gh release delete "$TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$TAG" build/out/open_places/* --latest \
+            --title "ข้อมูลร้าน Overture $TAG" \
+            --notes "Overture Maps places release ${{ steps.rel.outputs.release }} · ${ROWS} places in Thailand · built $(date -u +%Y-%m-%d). Attribution: Overture Maps Foundation (see NOTICE.txt)."
+
+      # a scheduled workflow stops after 60 days without commits: one small status file keeps it alive
+      - name: Status file
+        run: |
+          printf '{"checked":"%s","release":"%s","built":%s}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${{ steps.rel.outputs.release }}" "${{ steps.have.outputs.skip == '0' && 'true' || 'false' }}" > status.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add status.json
+          git commit -m "status ${{ steps.rel.outputs.release }}" || exit 0
+          git push
