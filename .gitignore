@@ -1,0 +1,3 @@
+build/th.parquet
+build/out/
+__pycache__/
